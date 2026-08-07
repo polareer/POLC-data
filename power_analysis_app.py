@@ -18,6 +18,7 @@ from power_analysis_core import (
     get_device_time_range,
     list_batches,
     list_devices,
+    list_process_rules,
     list_products,
     preprocess,
     resolve_sources,
@@ -41,6 +42,8 @@ def build_chinese_detail_export(detail: pd.DataFrame) -> pd.DataFrame:
         {
             "批次编号": detail["batch_id"],
             "产品型号": detail["product"],
+            "工序号": detail["process_ids"],
+            "温度点": detail["temperature_points"],
             "开始时间": pd.to_datetime(detail["begin_ts"]).dt.strftime("%Y-%m-%d %H:%M:%S"),
             "结束时间": pd.to_datetime(detail["stop_ts"]).dt.strftime("%Y-%m-%d %H:%M:%S"),
             "测试时长(分钟)": detail["duration_hours"] * 60,
@@ -87,6 +90,8 @@ class PowerAnalysisApp:
         self.events: queue.Queue = queue.Queue()
         self.devices = pd.DataFrame()
         self.products = pd.DataFrame()
+        self.process_rules = pd.DataFrame()
+        self.process_ids: list[str | None] = [None]
         self.batches = pd.DataFrame()
         self.batch_ids: list[int | None] = [None]
         self.summary = pd.DataFrame()
@@ -94,6 +99,12 @@ class PowerAnalysisApp:
         self.device_time_start = None
         self.device_time_end = None
         self.preprocessing = False
+        self.optional_result_vars = {
+            "批次": tk.BooleanVar(value=False),
+            "覆盖率": tk.BooleanVar(value=False),
+            "合格率": tk.BooleanVar(value=False),
+            "批次类型": tk.BooleanVar(value=False),
+        }
 
         root.title(APP_TITLE)
         root.geometry("1600x980")
@@ -155,10 +166,11 @@ class PowerAnalysisApp:
         self.device_combo.bind("<<ComboboxSelected>>", lambda _: self._load_products())
         ttk.Label(controls, text="产品型号（Ctrl/Shift 多选）").grid(row=0, column=2, sticky="nw")
         self.product_list = tk.Listbox(controls, selectmode="extended", exportselection=False, height=5, font=("Consolas", 10))
-        self.product_list.grid(row=0, column=3, rowspan=7, sticky="nsew", padx=(6, 12))
+        self.product_list.grid(row=0, column=3, rowspan=9, sticky="nsew", padx=(6, 12))
         scroll = ttk.Scrollbar(controls, orient="vertical", command=self.product_list.yview)
-        scroll.grid(row=0, column=4, rowspan=7, sticky="ns")
+        scroll.grid(row=0, column=4, rowspan=9, sticky="ns")
         self.product_list.configure(yscrollcommand=scroll.set)
+        self.product_list.bind("<<ListboxSelect>>", lambda _: self._load_process_rules())
 
         ttk.Label(controls, text="开始时间").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.start_var = tk.StringVar()
@@ -176,15 +188,23 @@ class PowerAnalysisApp:
             controls,
             text="格式 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS；筛选与该时段有交集的批次",
             style="Subtitle.TLabel",
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         ttk.Label(controls, text="最短测试时长(分钟)").grid(row=4, column=0, sticky="w", pady=(6, 0))
         self.min_duration_var = tk.StringVar(value="120")
         ttk.Entry(controls, textvariable=self.min_duration_var, width=12).grid(row=4, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
 
-        ttk.Label(controls, text="具体批次").grid(row=5, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(controls, text="PROCESSID工序").grid(row=5, column=0, sticky="w", pady=(6, 0))
+        self.process_var = tk.StringVar(value="自动（全部配置工序）")
+        self.process_combo = ttk.Combobox(controls, textvariable=self.process_var, state="readonly")
+        self.process_combo.grid(row=5, column=1, sticky="ew", padx=(6, 16), pady=(6, 0))
+        self.process_combo["values"] = ["自动（全部配置工序）"]
+        self.process_combo.current(0)
+        self.process_combo.bind("<<ComboboxSelected>>", lambda _: self._clear_batches())
+
+        ttk.Label(controls, text="具体批次").grid(row=6, column=0, sticky="w", pady=(6, 0))
         batch_frame = ttk.Frame(controls)
-        batch_frame.grid(row=5, column=1, sticky="ew", padx=(6, 16), pady=(6, 0))
+        batch_frame.grid(row=6, column=1, sticky="ew", padx=(6, 16), pady=(6, 0))
         batch_frame.columnconfigure(0, weight=1)
         self.batch_var = tk.StringVar(value="全部符合条件的批次")
         self.batch_combo = ttk.Combobox(batch_frame, textvariable=self.batch_var, state="readonly")
@@ -198,27 +218,32 @@ class PowerAnalysisApp:
             controls,
             text="仅使用单产品独占批次（推荐，避免混合测试无法区分功耗）",
             variable=self.exclusive_var,
-        ).grid(row=6, column=2, columnspan=2, sticky="w", pady=(5, 0))
+        ).grid(row=7, column=2, columnspan=2, sticky="w", pady=(5, 0))
         action = ttk.Frame(controls)
-        action.grid(row=0, column=5, rowspan=7, sticky="ns")
+        action.grid(row=0, column=5, rowspan=9, sticky="ns")
         self.analyze_button = ttk.Button(action, text="开始对比", command=self._analyze, state="disabled")
         self.analyze_button.pack(fill="x", pady=(0, 8))
         self.export_button = ttk.Button(action, text="导出结果", command=self._export, state="disabled")
         self.export_button.pack(fill="x")
+        ttk.Button(action, text="结果列设置", command=self._show_result_column_settings).pack(fill="x", pady=(8, 0))
 
         summary_frame = ttk.LabelFrame(outer, text="产品对比汇总", style="Section.TLabelframe", padding=6)
         summary_frame.pack(fill="x")
         summary_columns = [
-            "产品型号", "测试批次", "功耗匹配批次", "独占批次", "混合批次", "测试时长(min)", "测试合格率", "测试工位数",
+            "产品型号", "工序号", "温度点", "测试批次", "功耗匹配批次", "独占批次", "混合批次", "测试时长(min)", "测试合格率", "测试工位数",
             "有效观测(h)", "分摊电量(kWh)", "批均电量(kWh)", "设备平均功率(kW)", "峰值功率(kW)", "平均覆盖率",
         ]
         self.summary_tree = ttk.Treeview(summary_frame, columns=summary_columns, show="headings", height=4)
         for column in summary_columns:
             self.summary_tree.heading(column, text=column)
             width = 165 if column == "产品型号" else 92
+            if column == "工序号":
+                width = 105
+            if column == "温度点":
+                width = 185
             if column == "测试时长(min)":
                 width = 112
-            self.summary_tree.column(column, width=width, anchor="e" if column != "产品型号" else "w")
+            self.summary_tree.column(column, width=width, anchor="w" if column in {"产品型号", "工序号", "温度点"} else "e")
         self.summary_tree.pack(fill="x")
 
         notebook = ttk.Notebook(outer)
@@ -233,13 +258,17 @@ class PowerAnalysisApp:
         self.chart_canvas.bind("<Configure>", lambda _: self._draw_charts())
 
         detail_columns = [
-            "批次", "产品型号", "开始时间", "结束时间", "测试时长(min)", "测试合格率", "测试工位数",
+            "批次", "产品型号", "工序号", "温度点", "开始时间", "结束时间", "测试时长(min)", "测试合格率", "测试工位数",
             "批次类型", "采样数", "覆盖率", "分摊电量(kWh)", "设备均功率(kW)", "峰值功率(kW)",
         ]
         self.detail_tree = ttk.Treeview(detail_tab, columns=detail_columns, show="headings")
         for column in detail_columns:
             self.detail_tree.heading(column, text=column)
-            self.detail_tree.column(column, width=165 if "时间" in column or column == "产品型号" else 105, anchor="w" if column == "产品型号" else "e")
+            self.detail_tree.column(
+                column,
+                width=185 if column == "温度点" else (165 if "时间" in column or column == "产品型号" else 105),
+                anchor="w" if column in {"产品型号", "工序号", "温度点"} else "e",
+            )
         xscroll = ttk.Scrollbar(detail_tab, orient="horizontal", command=self.detail_tree.xview)
         yscroll = ttk.Scrollbar(detail_tab, orient="vertical", command=self.detail_tree.yview)
         self.detail_tree.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
@@ -248,6 +277,20 @@ class PowerAnalysisApp:
         xscroll.grid(row=1, column=0, sticky="ew")
         detail_tab.rowconfigure(0, weight=1)
         detail_tab.columnconfigure(0, weight=1)
+
+        self.summary_optional_columns = {
+            "批次": {"测试批次", "功耗匹配批次"},
+            "覆盖率": {"平均覆盖率"},
+            "合格率": {"测试合格率"},
+            "批次类型": {"独占批次", "混合批次"},
+        }
+        self.detail_optional_columns = {
+            "批次": {"批次"},
+            "覆盖率": {"覆盖率"},
+            "合格率": {"测试合格率"},
+            "批次类型": {"批次类型"},
+        }
+        self._apply_result_columns()
 
         self.status_var = tk.StringVar(value="准备中")
         ttk.Label(outer, textvariable=self.status_var, style="Subtitle.TLabel").pack(fill="x", pady=(2, 0))
@@ -306,6 +349,7 @@ class PowerAnalysisApp:
                     kanban_profile = payload["kanban_profile"]
                     self.status_var.set(
                         f"预处理完成：工艺表采用 {kanban_profile['rows']:,} 行、跳过隐藏 {kanban_profile.get('hidden_rows_skipped', 0):,} 行；"
+                        f"Sheet4 导入 {kanban_profile.get('process_config_rows', 0):,} 条型号工序规则；"
                         f"{payload['batch_count']:,} 个测试批次，{payload['link_profile']['matched_batches']:,} 个批次匹配到功耗"
                     )
                     self.preprocess_button.configure(state="normal")
@@ -363,7 +407,7 @@ class PowerAnalysisApp:
                 chosen += 1
         if chosen == 0 and len(self.products):
             self.product_list.selection_set(0, min(1, len(self.products) - 1))
-        self._clear_batches()
+        self._load_process_rules()
 
     def _set_time_range(self, days: int | None = None) -> None:
         if not self.device_time_start or not self.device_time_end:
@@ -378,6 +422,26 @@ class PowerAnalysisApp:
 
     def _selected_products(self) -> list[str]:
         return [self.product_list.get(index) for index in self.product_list.curselection()]
+
+    def _load_process_rules(self) -> None:
+        products = self._selected_products()
+        previous = self._selected_process()
+        self.process_rules = list_process_rules(self.database, products)
+        available = sorted(
+            set(self.process_rules["process_id"].astype(str)),
+            key=lambda item: (not item.isdigit(), int(item) if item.isdigit() else item),
+        ) if not self.process_rules.empty else []
+        self.process_ids = [None, *available]
+        automatic_label = f"自动（{'/'.join(available)}）" if available else "自动（无配置工序）"
+        labels = [automatic_label, *(f"工序 {process}" for process in available)]
+        self.process_combo["values"] = labels
+        selected_index = self.process_ids.index(previous) if previous in self.process_ids else 0
+        self.process_combo.current(selected_index)
+        self._clear_batches()
+
+    def _selected_process(self) -> str | None:
+        index = self.process_combo.current()
+        return self.process_ids[index] if 0 <= index < len(self.process_ids) else None
 
     def _clear_batches(self) -> None:
         self.batches = pd.DataFrame()
@@ -407,6 +471,7 @@ class PowerAnalysisApp:
                 start_date=self.start_var.get().strip() or None,
                 end_date=self.end_var.get().strip() or None,
                 min_duration_minutes=self.min_duration_var.get().strip(),
+                process_id=self._selected_process(),
             )
         except Exception as exc:
             if show_message:
@@ -448,12 +513,20 @@ class PowerAnalysisApp:
                 end_date=self.end_var.get().strip() or None,
                 min_duration_minutes=self.min_duration_var.get().strip(),
                 batch_id=chosen_batch,
+                process_id=self._selected_process(),
             )
         except Exception as exc:
             messagebox.showerror("分析失败", str(exc))
             return
         if self.summary.empty:
-            messagebox.showinfo("没有数据", "当前条件没有可分析的测试批次。可尝试降低最短测试时长或取消“仅使用单产品独占批次”。")
+            configured_products = set(self.process_rules["product"]) if not self.process_rules.empty else set()
+            missing = [product for product in products if product not in configured_products]
+            missing_note = f"\n未在Sheet4配置的型号：{'、'.join(missing)}。" if missing else ""
+            messagebox.showinfo(
+                "没有数据",
+                "当前条件没有符合Sheet4工序配置的测试批次。"
+                f"{missing_note}\n也可尝试降低最短测试时长或取消“仅使用单产品独占批次”。",
+            )
             return
         self._render_summary()
         self._render_detail()
@@ -463,9 +536,10 @@ class PowerAnalysisApp:
         mode = "单产品独占批次" if self.exclusive_var.get() else "独占 + 混合批次POS分摊"
         period = f"{self.start_var.get().strip() or '最早'} 至 {self.end_var.get().strip() or '最晚'}"
         batch_text = f"批次#{chosen_batch}" if chosen_batch is not None else "全部符合条件的批次"
+        process_text = self.process_var.get() or "自动筛选"
         self.status_var.set(
             f"分析完成：{len(products)} 个产品，{matched} 个功耗匹配批次；{batch_text}；"
-            f"最短时长 {self.min_duration_var.get().strip()} 分钟；时段：{period}；口径：{mode}"
+            f"工序：{process_text}；最短时长 {self.min_duration_var.get().strip()} 分钟；时段：{period}；口径：{mode}"
         )
 
     def _render_summary(self) -> None:
@@ -484,6 +558,46 @@ class PowerAnalysisApp:
                     values.append(value)
             self.summary_tree.insert("", "end", values=values)
 
+    def _apply_result_columns(self) -> None:
+        def visible_columns(tree: ttk.Treeview, groups: dict[str, set[str]]) -> list[str]:
+            hidden = {
+                column
+                for group, columns in groups.items()
+                if not self.optional_result_vars[group].get()
+                for column in columns
+            }
+            return [column for column in tree["columns"] if column not in hidden]
+
+        self.summary_tree["displaycolumns"] = visible_columns(self.summary_tree, self.summary_optional_columns)
+        self.detail_tree["displaycolumns"] = visible_columns(self.detail_tree, self.detail_optional_columns)
+
+    def _show_result_column_settings(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("结果列设置")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="勾选后在分析结果中显示对应列：").pack(anchor="w", pady=(0, 8))
+        for label, variable in self.optional_result_vars.items():
+            ttk.Checkbutton(
+                frame,
+                text=label,
+                variable=variable,
+                command=self._apply_result_columns,
+            ).pack(anchor="w", pady=3)
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(10, 0))
+
+        def restore_default() -> None:
+            for variable in self.optional_result_vars.values():
+                variable.set(False)
+            self._apply_result_columns()
+
+        ttk.Button(buttons, text="恢复默认", command=restore_default).pack(side="left")
+        ttk.Button(buttons, text="确定", command=dialog.destroy).pack(side="right")
+        dialog.grab_set()
+
     def _render_detail(self) -> None:
         for item in self.detail_tree.get_children():
             self.detail_tree.delete(item)
@@ -494,6 +608,8 @@ class PowerAnalysisApp:
                 values=(
                     f"#{row.batch_id}",
                     row.product,
+                    row.process_ids,
+                    row.temperature_points,
                     row.begin_ts.strftime("%Y-%m-%d %H:%M:%S"),
                     row.stop_ts.strftime("%Y-%m-%d %H:%M:%S"),
                     f"{row.duration_hours * 60:.1f}",

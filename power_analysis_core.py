@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 MERGE_GAP_SECONDS = 300
 BUNDLED_SITE_PACKAGES = Path(r"C:\Users\zzr\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\Lib\site-packages")
 
@@ -112,20 +112,23 @@ def create_schema(connection: sqlite3.Connection) -> None:
         DROP TABLE IF EXISTS raw_cycles;
         DROP TABLE IF EXISTS power_samples;
         DROP TABLE IF EXISTS test_batches;
+        DROP TABLE IF EXISTS batch_processes;
         DROP TABLE IF EXISTS batch_products;
+        DROP TABLE IF EXISTS product_process_config;
 
         CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE raw_cycles(
             device_id TEXT NOT NULL,
             equipment_serial TEXT NOT NULL,
             product TEXT NOT NULL,
+            process_id TEXT,
             pos TEXT,
             loadcell_id TEXT,
             begin_ts TEXT NOT NULL,
             stop_ts TEXT NOT NULL,
             status TEXT,
             qcode REAL,
-            UNIQUE(device_id, equipment_serial, product, pos, loadcell_id, begin_ts, stop_ts)
+            UNIQUE(device_id, equipment_serial, product, process_id, pos, loadcell_id, begin_ts, stop_ts)
         );
         CREATE TABLE power_samples(
             device_id TEXT NOT NULL,
@@ -167,6 +170,19 @@ def create_schema(connection: sqlite3.Connection) -> None:
             allocated_avg_power_kw REAL,
             PRIMARY KEY(batch_id, product),
             FOREIGN KEY(batch_id) REFERENCES test_batches(batch_id)
+        );
+        CREATE TABLE batch_processes(
+            batch_id INTEGER NOT NULL,
+            product TEXT NOT NULL,
+            process_id TEXT NOT NULL,
+            PRIMARY KEY(batch_id, product, process_id),
+            FOREIGN KEY(batch_id) REFERENCES test_batches(batch_id)
+        );
+        CREATE TABLE product_process_config(
+            product TEXT NOT NULL,
+            process_id TEXT NOT NULL,
+            temperature_profile TEXT NOT NULL,
+            PRIMARY KEY(product, process_id)
         );
         """
     )
@@ -271,6 +287,7 @@ def read_kanban(path: Path, connection: sqlite3.Connection, progress=None) -> di
     device_i = find_header(headers, prefix=["GROUPNAME"])
     serial_i = find_header(headers, prefix=["EQUIPMENTNAME"])
     product_i = find_header(headers, prefix=["PRODUCTIONTYPE"])
+    process_i = find_header(headers, prefix=["PROCESSID"])
     pos_i = find_header(headers, exact=["POS"])
     begin_i = find_header(headers, exact=["BEGINTIME"])
     stop_i = find_header(headers, exact=["STOPTIME"])
@@ -305,6 +322,7 @@ def read_kanban(path: Path, connection: sqlite3.Connection, progress=None) -> di
                 device,
                 serial,
                 product,
+                clean_text(row[process_i]),
                 clean_text(row[pos_i]),
                 clean_text(row[loadcell_i]),
                 begin.isoformat(sep=" ", timespec="microseconds"),
@@ -315,13 +333,32 @@ def read_kanban(path: Path, connection: sqlite3.Connection, progress=None) -> di
         )
         valid += 1
         if len(buffer) >= 20_000:
-            connection.executemany("INSERT OR IGNORE INTO raw_cycles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", buffer)
+            connection.executemany("INSERT OR IGNORE INTO raw_cycles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", buffer)
             connection.commit()
             buffer.clear()
             if progress:
                 progress(f"正在读取工艺表：已扫描 {source_rows:,} 行，采用 {total:,} 行")
     if buffer:
-        connection.executemany("INSERT OR IGNORE INTO raw_cycles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", buffer)
+        connection.executemany("INSERT OR IGNORE INTO raw_cycles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", buffer)
+        connection.commit()
+    config_rows: list[tuple[str, str, str]] = []
+    if "Sheet4" in workbook.sheetnames:
+        config_sheet = workbook["Sheet4"]
+        config_rows_iter = config_sheet.iter_rows(values_only=True)
+        config_headers = next(config_rows_iter, ())
+        for config_row in config_rows_iter:
+            product = clean_text(config_row[0] if config_row else None)
+            if not product:
+                continue
+            for process_value, temperature_value in zip(config_headers[1:], config_row[1:]):
+                process_id = clean_text(process_value)
+                temperature_profile = clean_text(temperature_value)
+                if process_id and temperature_profile:
+                    config_rows.append((product, process_id, temperature_profile))
+        connection.executemany(
+            "INSERT OR REPLACE INTO product_process_config(product, process_id, temperature_profile) VALUES (?, ?, ?)",
+            config_rows,
+        )
         connection.commit()
     workbook.close()
     connection.execute("CREATE INDEX idx_cycles_device_time ON raw_cycles(device_id, equipment_serial, begin_ts, stop_ts)")
@@ -334,6 +371,7 @@ def read_kanban(path: Path, connection: sqlite3.Connection, progress=None) -> di
         "missing_stop_rows": missing_stop,
         "invalid_duration_rows": invalid_duration,
         "missing_key_rows": missing_key,
+        "process_config_rows": len(config_rows),
     }
 
 
@@ -345,10 +383,20 @@ class BatchState:
     stop: datetime
     row_count: int = 0
     products: dict[str, dict[str, Any]] = field(
-        default_factory=lambda: defaultdict(lambda: {"positions": set(), "rows": 0, "passed_rows": 0})
+        default_factory=lambda: defaultdict(
+            lambda: {"positions": set(), "processes": set(), "rows": 0, "passed_rows": 0}
+        )
     )
 
-    def add(self, product: str, pos: str, begin: datetime, stop: datetime, qcode: float | None) -> None:
+    def add(
+        self,
+        product: str,
+        process_id: str,
+        pos: str,
+        begin: datetime,
+        stop: datetime,
+        qcode: float | None,
+    ) -> None:
         self.begin = min(self.begin, begin)
         self.stop = max(self.stop, stop)
         self.row_count += 1
@@ -357,16 +405,19 @@ class BatchState:
             self.products[product]["passed_rows"] += 1
         if pos:
             self.products[product]["positions"].add(pos)
+        if process_id:
+            self.products[product]["processes"].add(process_id)
 
 
 def build_batches(connection: sqlite3.Connection, progress=None) -> int:
     cursor = connection.execute(
-        "SELECT device_id, equipment_serial, product, pos, begin_ts, stop_ts, qcode "
+        "SELECT device_id, equipment_serial, product, process_id, pos, begin_ts, stop_ts, qcode "
         "FROM raw_cycles ORDER BY device_id, equipment_serial, begin_ts, stop_ts"
     )
     current: BatchState | None = None
     batch_rows: list[tuple[Any, ...]] = []
     product_rows: list[tuple[Any, ...]] = []
+    process_rows: list[tuple[Any, ...]] = []
     batch_id = 0
 
     def flush() -> None:
@@ -411,8 +462,12 @@ def build_batches(connection: sqlite3.Connection, progress=None) -> int:
                     attribution,
                 )
             )
+            process_rows.extend(
+                (batch_id, product, process_id)
+                for process_id in sorted(details["processes"])
+            )
 
-    for device, serial, product, pos, begin_text, stop_text, qcode in cursor:
+    for device, serial, product, process_id, pos, begin_text, stop_text, qcode in cursor:
         begin = datetime.fromisoformat(begin_text)
         stop = datetime.fromisoformat(stop_text)
         if (
@@ -423,7 +478,7 @@ def build_batches(connection: sqlite3.Connection, progress=None) -> int:
         ):
             flush()
             current = BatchState(device, serial, begin, stop)
-        current.add(product, pos, begin, stop, qcode)
+        current.add(product, process_id, pos, begin, stop, qcode)
         if len(batch_rows) >= 2_000:
             connection.executemany(
                 "INSERT INTO test_batches(batch_id, device_id, equipment_serial, begin_ts, stop_ts, duration_hours, product_count, row_count) "
@@ -435,9 +490,14 @@ def build_batches(connection: sqlite3.Connection, progress=None) -> int:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 product_rows,
             )
+            connection.executemany(
+                "INSERT INTO batch_processes(batch_id, product, process_id) VALUES (?, ?, ?)",
+                process_rows,
+            )
             connection.commit()
             batch_rows.clear()
             product_rows.clear()
+            process_rows.clear()
             if progress:
                 progress(f"已合并测试批次：{batch_id:,}")
     flush()
@@ -451,6 +511,10 @@ def build_batches(connection: sqlite3.Connection, progress=None) -> int:
             "INSERT INTO batch_products(batch_id, product, pos_count, pos_list, row_count, passed_rows, pass_rate, allocation_share, attribution) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             product_rows,
+        )
+        connection.executemany(
+            "INSERT INTO batch_processes(batch_id, product, process_id) VALUES (?, ?, ?)",
+            process_rows,
         )
     connection.commit()
     return batch_id
@@ -644,6 +708,25 @@ def list_products(database: Path, device_id: str, equipment_serial: str) -> pd.D
     return frame
 
 
+def list_process_rules(database: Path, products: list[str]) -> pd.DataFrame:
+    """Return Sheet4 PROCESSID and temperature rules for the selected products."""
+    if not products:
+        return pd.DataFrame(columns=["product", "process_id", "temperature_profile"])
+    placeholders = ",".join("?" for _ in products)
+    query = f"""
+        SELECT product, process_id, temperature_profile
+        FROM product_process_config
+        WHERE product IN ({placeholders})
+        ORDER BY product,
+                 CASE WHEN process_id GLOB '[0-9]*' THEN CAST(process_id AS INTEGER) END,
+                 process_id
+    """
+    connection = sqlite3.connect(database)
+    frame = pd.read_sql_query(query, connection, params=products)
+    connection.close()
+    return frame
+
+
 def get_device_time_range(database: Path, device_id: str, equipment_serial: str) -> tuple[datetime | None, datetime | None]:
     """Return the first batch start and last batch stop for one device selection."""
     connection = sqlite3.connect(database)
@@ -694,6 +777,7 @@ def build_batch_conditions(
     end_date: str | None,
     min_duration_minutes: float | int | str | None,
     batch_id: int | None = None,
+    process_id: str | None = None,
 ) -> tuple[list[str], list[Any]]:
     placeholders = ",".join("?" for _ in products)
     conditions = ["tb.device_id=?", "tb.equipment_serial=?", f"bp.product IN ({placeholders})"]
@@ -715,6 +799,18 @@ def build_batch_conditions(
     if batch_id is not None:
         conditions.append("tb.batch_id=?")
         params.append(int(batch_id))
+    selected_process = clean_text(process_id)
+    process_condition = " AND bpr.process_id=?" if selected_process else ""
+    config_fallback = "" if selected_process else "NOT EXISTS (SELECT 1 FROM product_process_config) OR "
+    conditions.append(
+        f"({config_fallback}EXISTS ("
+        "SELECT 1 FROM batch_processes bpr "
+        "JOIN product_process_config ppc "
+        "ON ppc.product=bpr.product AND ppc.process_id=bpr.process_id "
+        f"WHERE bpr.batch_id=tb.batch_id AND bpr.product=bp.product{process_condition}))"
+    )
+    if selected_process:
+        params.append(selected_process)
     return conditions, params
 
 
@@ -727,12 +823,13 @@ def list_batches(
     start_date: str | None = None,
     end_date: str | None = None,
     min_duration_minutes: float | int | str | None = 120,
+    process_id: str | None = None,
 ) -> pd.DataFrame:
     if not products:
         return pd.DataFrame()
     conditions, params = build_batch_conditions(
         device_id, equipment_serial, products, include_mixed,
-        start_date, end_date, min_duration_minutes,
+        start_date, end_date, min_duration_minutes, process_id=process_id,
     )
     query = f"""
         SELECT tb.batch_id, GROUP_CONCAT(bp.product, ' + ') AS products,
@@ -762,15 +859,27 @@ def compare_products(
     end_date: str | None = None,
     min_duration_minutes: float | int | str | None = 120,
     batch_id: int | None = None,
+    process_id: str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     if not products:
         return pd.DataFrame(), pd.DataFrame()
     conditions, params = build_batch_conditions(
         device_id, equipment_serial, products, include_mixed,
-        start_date, end_date, min_duration_minutes, batch_id,
+        start_date, end_date, min_duration_minutes, batch_id, process_id,
     )
     query = f"""
-        SELECT bp.product, tb.batch_id, tb.begin_ts, tb.stop_ts, tb.duration_hours,
+        SELECT bp.product,
+               (SELECT GROUP_CONCAT(bpr.process_id, '/')
+                FROM batch_processes bpr
+                JOIN product_process_config ppc
+                  ON ppc.product=bpr.product AND ppc.process_id=bpr.process_id
+                WHERE bpr.batch_id=tb.batch_id AND bpr.product=bp.product) AS process_ids,
+               (SELECT GROUP_CONCAT(bpr.process_id || ':' || ppc.temperature_profile, '|')
+                FROM batch_processes bpr
+                JOIN product_process_config ppc
+                  ON ppc.product=bpr.product AND ppc.process_id=bpr.process_id
+                WHERE bpr.batch_id=tb.batch_id AND bpr.product=bp.product) AS process_profiles,
+               tb.batch_id, tb.begin_ts, tb.stop_ts, tb.duration_hours,
                tb.product_count, bp.pos_count, bp.pos_list, bp.row_count, bp.passed_rows, bp.pass_rate,
                bp.allocation_share, bp.attribution,
                tb.sample_count, tb.observed_hours, tb.coverage_ratio,
@@ -787,6 +896,23 @@ def compare_products(
         return pd.DataFrame(), detail
     detail["begin_ts"] = pd.to_datetime(detail["begin_ts"])
     detail["stop_ts"] = pd.to_datetime(detail["stop_ts"])
+    def sorted_process_ids(value: Any) -> str:
+        process_ids = {item for item in clean_text(value).split("/") if item}
+        return "/".join(sorted(process_ids, key=lambda item: (not item.isdigit(), int(item) if item.isdigit() else item)))
+
+    detail["process_ids"] = detail["process_ids"].map(sorted_process_ids)
+    def sorted_process_profiles(value: Any) -> str:
+        profiles: dict[str, str] = {}
+        for item in clean_text(value).split("|"):
+            process, separator, temperatures = item.partition(":")
+            if separator and process and (not process_id or process == clean_text(process_id)):
+                profiles[process] = temperatures
+        ordered = sorted(profiles, key=lambda item: (not item.isdigit(), int(item) if item.isdigit() else item))
+        return "；".join(f"{process}:{profiles[process]}" for process in ordered)
+
+    if process_id:
+        detail["process_ids"] = clean_text(process_id)
+    detail["temperature_points"] = detail["process_profiles"].map(sorted_process_profiles)
     detail["matched"] = detail["sample_count"].ge(2) & detail["allocated_energy_kwh"].notna()
 
     summaries = []
@@ -801,6 +927,8 @@ def compare_products(
         summaries.append(
             {
                 "产品型号": product,
+                "工序号": sorted_process_ids("/".join(group["process_ids"])),
+                "温度点": "；".join(dict.fromkeys(filter(None, group["temperature_points"]))),
                 "测试批次": int(len(group)),
                 "功耗匹配批次": int(len(matched)),
                 "独占批次": int(group["product_count"].eq(1).sum()),

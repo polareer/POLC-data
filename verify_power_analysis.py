@@ -6,6 +6,7 @@ from power_analysis_core import (
     compare_products,
     list_batches,
     list_devices,
+    list_process_rules,
     list_products,
     normalize_filter_time,
     normalize_min_duration,
@@ -36,6 +37,10 @@ products_frame = list_products(database, device_id, serial)
 assert not products_frame.empty, "所选设备没有产品"
 products = products_frame["product"].head(2).tolist()
 
+process_rules = list_process_rules(database, products)
+assert not process_rules.empty, "所选产品在Sheet4中没有PROCESSID配置"
+assert process_rules["temperature_profile"].astype(str).str.len().gt(0).all(), "Sheet4温度变化信息缺失"
+
 batches = list_batches(
     database, device_id, serial, products,
     include_mixed=True, min_duration_minutes=120,
@@ -51,6 +56,10 @@ summary, detail = compare_products(
 )
 assert not summary.empty and not detail.empty, "汇总或批次明细为空"
 assert (detail["duration_hours"] * 60 >= 120).all(), "明细包含短批次"
+assert "工序号" in summary.columns, "汇总结果缺少工序号"
+assert detail["process_ids"].astype(str).str.len().gt(0).all(), "批次明细缺少工序号"
+assert "温度点" in summary.columns, "汇总结果缺少温度点"
+assert detail["temperature_points"].astype(str).str.len().gt(0).all(), "批次明细缺少温度点"
 
 batch_id = int(batches.iloc[0]["batch_id"])
 single_summary, single_detail = compare_products(
@@ -63,6 +72,8 @@ assert int(single_detail.iloc[0]["batch_id"]) == batch_id, "具体批次返回�
 summary.to_csv(program_dir / "output" / "验证_产品功耗对比.csv", index=False, encoding="utf-8-sig")
 chinese_detail = build_chinese_detail_export(detail)
 assert "batch_id" not in chinese_detail.columns and "批次编号" in chinese_detail.columns, "批次明细仍包含英文表头"
+assert "工序号" in chinese_detail.columns, "中文导出缺少工序号"
+assert "温度点" in chinese_detail.columns, "中文导出缺少温度点"
 chinese_detail.to_csv(program_dir / "output" / "验证_批次功耗明细.csv", index=False, encoding="utf-8-sig")
 print("PASS")
 print(f"设备={device_id}，产品={products}，120分钟以上批次={len(batches)}，功耗匹配={int(detail['matched'].sum())}")
