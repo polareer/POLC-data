@@ -20,6 +20,23 @@ import pandas as pd
 SCHEMA_VERSION = 5
 MERGE_GAP_SECONDS = 300
 BUNDLED_SITE_PACKAGES = Path(r"C:\Users\zzr\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\Lib\site-packages")
+DEVICE_SPECS: dict[str, tuple[float, int | None]] = {
+    "C17": (11.0, 128),
+    "C18": (11.0, 128),
+    "D53": (40.0, 64),
+    "D55": (38.0, 48),
+    "D57": (20.0, 60),
+    "D59": (20.0, 60),
+    "D60": (20.0, 60),
+    "D62": (20.0, 60),
+    "D63": (40.0, 48),
+    "D64": (40.0, 48),
+    "D65": (40.0, 36),
+    "D67": (42.0, 64),
+    "D69": (40.0, 64),
+    "A80": (16.0, 16),
+    "Z93": (2.57, None),
+}
 
 
 def load_workbook(*args, **kwargs):
@@ -913,11 +930,16 @@ def compare_products(
     if process_id:
         detail["process_ids"] = clean_text(process_id)
     detail["temperature_points"] = detail["process_profiles"].map(sorted_process_profiles)
+    rated_power_kw, total_positions = DEVICE_SPECS.get(device_id, (float("nan"), None))
+    detail["rated_power_kw"] = rated_power_kw
+    detail["total_positions"] = total_positions
     detail["matched"] = detail["sample_count"].ge(2) & detail["allocated_energy_kwh"].notna()
+    detail["unit_avg_energy_kwh"] = detail["allocated_energy_kwh"] / detail["pos_count"].replace(0, np.nan)
 
     summaries = []
     for product, group in detail.groupby("product", sort=True):
         matched = group[group["matched"]]
+        matched_position_count = float(matched["pos_count"].sum())
         weight = matched["observed_hours"].fillna(0)
         weighted_power = (
             float(np.average(matched["avg_power_kw"], weights=weight))
@@ -927,6 +949,7 @@ def compare_products(
         summaries.append(
             {
                 "产品型号": product,
+                "额定功率(kW)": rated_power_kw,
                 "工序号": sorted_process_ids("/".join(group["process_ids"])),
                 "温度点": "；".join(dict.fromkeys(filter(None, group["temperature_points"]))),
                 "测试批次": int(len(group)),
@@ -936,12 +959,16 @@ def compare_products(
                 "测试时长(min)": float(group["duration_hours"].sum() * 60),
                 "测试合格率": float(group["passed_rows"].sum() / group["row_count"].sum()) if group["row_count"].sum() else 0.0,
                 "测试工位数": len({pos for value in group["pos_list"] for pos in json.loads(value)}),
-                "有效观测(h)": float(matched["observed_hours"].sum()),
+                "总工位数": total_positions,
+                "电表用电量(kWh)": float(matched["meter_energy_kwh"].sum()),
                 "分摊电量(kWh)": float(matched["allocated_energy_kwh"].sum()),
+                "单只平均用电量(kWh)": (
+                    float(matched["allocated_energy_kwh"].sum() / matched_position_count)
+                    if matched_position_count > 0 else float("nan")
+                ),
                 "批均电量(kWh)": float(matched["allocated_energy_kwh"].mean()) if len(matched) else float("nan"),
                 "设备平均功率(kW)": weighted_power,
                 "分摊平均功率(kW)": float(matched["allocated_avg_power_kw"].mean()) if len(matched) else float("nan"),
-                "峰值功率(kW)": float(matched["peak_power_kw"].max()) if len(matched) else float("nan"),
                 "平均覆盖率": float(matched["coverage_ratio"].mean()) if len(matched) else 0.0,
             }
         )

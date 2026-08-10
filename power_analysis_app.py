@@ -27,6 +27,161 @@ from power_analysis_core import (
 
 APP_TITLE = "设备—产品功耗对比分析"
 EXAMPLE_PRODUCTS = ["SLP846011KGV0025", "SLP846011KGV0050"]
+SOURCE_DIR = Path(__file__).resolve().parent
+RUNTIME_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else SOURCE_DIR
+DEFAULT_SEARCH_DIR = RUNTIME_DIR if getattr(sys, "frozen", False) else SOURCE_DIR.parent
+
+SUMMARY_FIELD_HELP = {
+    "产品型号": "本次汇总分析的产品型号。",
+    "额定功率(kW)": "设备参数表中该设备的额定功率。",
+    "工序号": "根据产品型号自动匹配、并可在分析条件中选择的PROCESSID。",
+    "温度点": "Sheet4中该产品、该工序对应的温度变化信息。",
+    "测试批次": "满足当前筛选条件的测试批次数。",
+    "功耗匹配批次": "成功关联到设备电表数据的测试批次数。",
+    "独占批次": "该批次只测试一个产品型号的批次数。",
+    "混合批次": "同一批次包含多个产品型号的批次数。",
+    "测试时长(min)": "符合条件的测试批次时长合计，单位为分钟。",
+    "测试合格率": "合格测试行数除以测试总行数，QCODE≥3视为合格。",
+    "测试工位数": "符合条件的数据中出现过的POS种类数。",
+    "总工位数": "设备参数表中该设备配置的总工位数。",
+    "电表用电量(kWh)": "匹配批次在设备用电表中的电量增量合计，未按产品分摊。",
+    "分摊电量(kWh)": "电表用电量按批次内产品工位占比分摊后的电量合计。",
+    "单只平均用电量(kWh)": "分摊电量合计除以各功耗匹配批次测试工位数之和。",
+    "批均电量(kWh)": "分摊电量除以功耗匹配批次数。",
+    "设备平均功率(kW)": "按电表有效采样时长加权的设备平均功率。",
+    "平均覆盖率": "各功耗匹配批次覆盖率的算术平均值。",
+}
+
+DETAIL_FIELD_HELP = {
+    "批次": "程序按设备和连续测试时间识别的测试批次编号。",
+    "产品型号": "该批次中的产品型号。",
+    "额定功率(kW)": "设备参数表中该设备的额定功率。",
+    "工序号": "该产品批次匹配到的PROCESSID。",
+    "温度点": "该产品、该工序对应的温度变化信息。",
+    "开始时间": "该测试批次的最早开始时间。",
+    "结束时间": "该测试批次的最晚结束时间。",
+    "测试时长(min)": "结束时间与开始时间之差，单位为分钟。",
+    "测试合格率": "该批次合格行数除以测试总行数，QCODE≥3视为合格。",
+    "测试工位数": "该产品在本批次出现的POS种类数。",
+    "总工位数": "设备参数表中该设备配置的总工位数。",
+    "批次类型": "区分单产品独占批次和多产品混合分摊批次。",
+    "覆盖率": "电表有效采样时长占测试批次时长的比例。",
+    "电表用电量(kWh)": "该批次直接取自设备用电表的电量增量，未按产品分摊。",
+    "分摊电量(kWh)": "该批次电表用电量按产品工位占比分摊的结果。",
+    "单只平均用电量(kWh)": "该批次分摊电量除以该产品的测试工位数。",
+    "设备均功率(kW)": "该批次设备功率采样值的时间加权平均值。",
+}
+
+SUMMARY_RESULT_COLUMNS = (
+    "产品型号", "额定功率(kW)", "工序号", "温度点", "测试批次", "功耗匹配批次", "独占批次", "混合批次",
+    "测试时长(min)", "测试合格率", "测试工位数", "总工位数", "电表用电量(kWh)", "分摊电量(kWh)",
+    "单只平均用电量(kWh)", "批均电量(kWh)", "设备平均功率(kW)", "平均覆盖率",
+)
+
+DETAIL_RESULT_COLUMNS = (
+    "批次", "产品型号", "额定功率(kW)", "工序号", "温度点", "开始时间", "结束时间", "测试时长(min)",
+    "测试合格率", "测试工位数", "总工位数", "批次类型", "覆盖率", "电表用电量(kWh)",
+    "分摊电量(kWh)", "单只平均用电量(kWh)", "设备均功率(kW)",
+)
+
+
+class TreeviewHeaderTooltip:
+    """Show a short field definition when hovering over a Treeview heading."""
+
+    def __init__(self, tree: ttk.Treeview, descriptions: dict[str, str]):
+        self.tree = tree
+        self.descriptions = descriptions
+        self.window: tk.Toplevel | None = None
+        self.active_column: str | None = None
+        tree.bind("<Motion>", self._on_motion, add="+")
+        tree.bind("<Leave>", lambda _event: self.hide(), add="+")
+        tree.bind("<ButtonPress>", lambda _event: self.hide(), add="+")
+
+    def _on_motion(self, event: tk.Event) -> None:
+        if self.tree.identify_region(event.x, event.y) != "heading":
+            self.hide()
+            return
+        token = self.tree.identify_column(event.x)
+        try:
+            index = int(token.removeprefix("#")) - 1
+        except ValueError:
+            self.hide()
+            return
+        displayed = tuple(self.tree["displaycolumns"])
+        if displayed == ("#all",):
+            displayed = tuple(self.tree["columns"])
+        if not 0 <= index < len(displayed):
+            self.hide()
+            return
+        column = str(displayed[index])
+        description = self.descriptions.get(column)
+        if not description:
+            self.hide()
+            return
+        if column != self.active_column:
+            self.show(column, description, event.x_root + 14, event.y_root + 18)
+
+    def show(self, column: str, text: str, x: int, y: int) -> None:
+        self.hide()
+        self.active_column = column
+        self.window = tk.Toplevel(self.tree)
+        self.window.wm_overrideredirect(True)
+        self.window.wm_geometry(f"+{x}+{y}")
+        tk.Label(
+            self.window,
+            text=text,
+            justify="left",
+            background="#FFFBEA",
+            foreground="#1F2937",
+            relief="solid",
+            borderwidth=1,
+            padx=7,
+            pady=5,
+            wraplength=360,
+            font=("Microsoft YaHei UI", 9),
+        ).pack()
+
+    def hide(self) -> None:
+        if self.window is not None:
+            self.window.destroy()
+            self.window = None
+        self.active_column = None
+
+
+class WidgetTooltip:
+    """Show explanatory text beside a regular widget while it is hovered."""
+
+    def __init__(self, widget: tk.Widget, text: str):
+        self.widget = widget
+        self.text = text
+        self.window: tk.Toplevel | None = None
+        widget.bind("<Enter>", self.show, add="+")
+        widget.bind("<Leave>", lambda _event: self.hide(), add="+")
+        widget.bind("<ButtonPress>", lambda _event: self.hide(), add="+")
+
+    def show(self, event: tk.Event) -> None:
+        self.hide()
+        self.window = tk.Toplevel(self.widget)
+        self.window.wm_overrideredirect(True)
+        self.window.wm_geometry(f"+{event.x_root + 14}+{event.y_root + 18}")
+        tk.Label(
+            self.window,
+            text=self.text,
+            justify="left",
+            background="#FFFBEA",
+            foreground="#1F2937",
+            relief="solid",
+            borderwidth=1,
+            padx=7,
+            pady=5,
+            wraplength=460,
+            font=("Microsoft YaHei UI", 9),
+        ).pack()
+
+    def hide(self) -> None:
+        if self.window is not None:
+            self.window.destroy()
+            self.window = None
 
 
 def build_chinese_detail_export(detail: pd.DataFrame) -> pd.DataFrame:
@@ -42,6 +197,7 @@ def build_chinese_detail_export(detail: pd.DataFrame) -> pd.DataFrame:
         {
             "批次编号": detail["batch_id"],
             "产品型号": detail["product"],
+            "额定功率(kW)": detail["rated_power_kw"],
             "工序号": detail["process_ids"],
             "温度点": detail["temperature_points"],
             "开始时间": pd.to_datetime(detail["begin_ts"]).dt.strftime("%Y-%m-%d %H:%M:%S"),
@@ -51,17 +207,16 @@ def build_chinese_detail_export(detail: pd.DataFrame) -> pd.DataFrame:
             "合格行数": detail["passed_rows"],
             "测试合格率": detail["pass_rate"],
             "测试工位数": detail["pos_count"],
+            "总工位数": detail["total_positions"],
             "测试工位列表": positions,
             "批次类型": batch_type,
             "产品分摊比例": detail["allocation_share"],
-            "功率采样数": detail["sample_count"],
-            "有效观测时长(h)": detail["observed_hours"],
             "覆盖率": detail["coverage_ratio"],
-            "设备电表电量(kWh)": detail["meter_energy_kwh"],
+            "电表用电量(kWh)": detail["meter_energy_kwh"],
             "功率积分电量(kWh)": detail["integrated_energy_kwh"],
             "设备平均功率(kW)": detail["avg_power_kw"],
-            "峰值功率(kW)": detail["peak_power_kw"],
             "分摊电量(kWh)": detail["allocated_energy_kwh"],
+            "单只平均用电量(kWh)": detail["unit_avg_energy_kwh"],
             "分摊功率积分电量(kWh)": detail["allocated_integrated_kwh"],
             "分摊平均功率(kW)": detail["allocated_avg_power_kw"],
             "是否匹配功耗": detail["matched"].map({True: "是", False: "否"}),
@@ -73,12 +228,40 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--kanban", type=Path, help="产品工艺/设备记录 XLSX")
     parser.add_argument("--eip", type=Path, help="设备用电量 XLSX")
-    parser.add_argument("--search-dir", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--database", type=Path, default=Path(__file__).resolve().parent / "output" / "power_analysis_cache.sqlite")
+    parser.add_argument("--search-dir", type=Path, default=DEFAULT_SEARCH_DIR)
+    parser.add_argument("--database", type=Path, default=RUNTIME_DIR / "output" / "power_analysis_cache.sqlite")
     parser.add_argument("--preprocess-only", action="store_true")
     parser.add_argument("--ui-smoke-test", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--force", action="store_true", help="忽略缓存并重新预处理")
     return parser.parse_args()
+
+
+def choose_sources_interactively() -> tuple[Path, Path] | None:
+    """Let a portable-build user select both source workbooks on first launch."""
+    picker = tk.Tk()
+    picker.withdraw()
+    messagebox.showinfo(
+        "请选择数据源",
+        "程序旁未找到完整数据源。接下来请依次选择产品工艺表和设备用电表。",
+        parent=picker,
+    )
+    kanban = filedialog.askopenfilename(
+        title="选择产品工艺表（文件名通常包含 kanban）",
+        filetypes=[("Excel 工作簿", "*.xlsx")],
+        parent=picker,
+    )
+    if not kanban:
+        picker.destroy()
+        return None
+    eip = filedialog.askopenfilename(
+        title="选择设备用电表（文件名通常包含 EIP 或 EPI）",
+        filetypes=[("Excel 工作簿", "*.xlsx")],
+        parent=picker,
+    )
+    picker.destroy()
+    if not eip:
+        return None
+    return Path(kanban).resolve(), Path(eip).resolve()
 
 
 class PowerAnalysisApp:
@@ -213,7 +396,7 @@ class PowerAnalysisApp:
         self.batch_combo.current(0)
         ttk.Button(batch_frame, text="更新批次", command=self._refresh_batches).grid(row=0, column=1, padx=(6, 0))
 
-        self.exclusive_var = tk.BooleanVar(value=True)
+        self.exclusive_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             controls,
             text="仅使用单产品独占批次（推荐，避免混合测试无法区分功耗）",
@@ -229,10 +412,7 @@ class PowerAnalysisApp:
 
         summary_frame = ttk.LabelFrame(outer, text="产品对比汇总", style="Section.TLabelframe", padding=6)
         summary_frame.pack(fill="x")
-        summary_columns = [
-            "产品型号", "工序号", "温度点", "测试批次", "功耗匹配批次", "独占批次", "混合批次", "测试时长(min)", "测试合格率", "测试工位数",
-            "有效观测(h)", "分摊电量(kWh)", "批均电量(kWh)", "设备平均功率(kW)", "峰值功率(kW)", "平均覆盖率",
-        ]
+        summary_columns = list(SUMMARY_RESULT_COLUMNS)
         self.summary_tree = ttk.Treeview(summary_frame, columns=summary_columns, show="headings", height=4)
         for column in summary_columns:
             self.summary_tree.heading(column, text=column)
@@ -245,6 +425,7 @@ class PowerAnalysisApp:
                 width = 112
             self.summary_tree.column(column, width=width, anchor="w" if column in {"产品型号", "工序号", "温度点"} else "e")
         self.summary_tree.pack(fill="x")
+        self.summary_header_tooltip = TreeviewHeaderTooltip(self.summary_tree, SUMMARY_FIELD_HELP)
 
         notebook = ttk.Notebook(outer)
         notebook.pack(fill="both", expand=True, pady=(8, 4))
@@ -257,10 +438,7 @@ class PowerAnalysisApp:
         self.chart_canvas.pack(fill="both", expand=True)
         self.chart_canvas.bind("<Configure>", lambda _: self._draw_charts())
 
-        detail_columns = [
-            "批次", "产品型号", "工序号", "温度点", "开始时间", "结束时间", "测试时长(min)", "测试合格率", "测试工位数",
-            "批次类型", "采样数", "覆盖率", "分摊电量(kWh)", "设备均功率(kW)", "峰值功率(kW)",
-        ]
+        detail_columns = list(DETAIL_RESULT_COLUMNS)
         self.detail_tree = ttk.Treeview(detail_tab, columns=detail_columns, show="headings")
         for column in detail_columns:
             self.detail_tree.heading(column, text=column)
@@ -277,6 +455,7 @@ class PowerAnalysisApp:
         xscroll.grid(row=1, column=0, sticky="ew")
         detail_tab.rowconfigure(0, weight=1)
         detail_tab.columnconfigure(0, weight=1)
+        self.detail_header_tooltip = TreeviewHeaderTooltip(self.detail_tree, DETAIL_FIELD_HELP)
 
         self.summary_optional_columns = {
             "批次": {"测试批次", "功耗匹配批次"},
@@ -550,10 +729,12 @@ class PowerAnalysisApp:
             values = []
             for column in columns:
                 value = row[column]
-                if column in {"平均覆盖率", "测试合格率"}:
+                if value is None or pd.isna(value):
+                    values.append("—")
+                elif column in {"平均覆盖率", "测试合格率"}:
                     values.append(f"{value:.1%}")
                 elif isinstance(value, float):
-                    values.append("—" if pd.isna(value) else f"{value:,.3f}")
+                    values.append(f"{value:,.3f}")
                 else:
                     values.append(value)
             self.summary_tree.insert("", "end", values=values)
@@ -578,14 +759,24 @@ class PowerAnalysisApp:
         dialog.transient(self.root)
         frame = ttk.Frame(dialog, padding=14)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="勾选后在分析结果中显示对应列：").pack(anchor="w", pady=(0, 8))
+        ttk.Label(frame, text="勾选后在分析结果中显示对应列；悬浮选项可查看字段说明：").pack(anchor="w", pady=(0, 8))
+        setting_tooltips = []
         for label, variable in self.optional_result_vars.items():
-            ttk.Checkbutton(
+            checkbox = ttk.Checkbutton(
                 frame,
                 text=label,
                 variable=variable,
                 command=self._apply_result_columns,
-            ).pack(anchor="w", pady=3)
+            )
+            checkbox.pack(anchor="w", pady=3)
+            fields = sorted(self.summary_optional_columns.get(label, set()) | self.detail_optional_columns.get(label, set()))
+            descriptions = []
+            for field in fields:
+                description = SUMMARY_FIELD_HELP.get(field) or DETAIL_FIELD_HELP.get(field)
+                if description:
+                    descriptions.append(f"{field}：{description}")
+            setting_tooltips.append(WidgetTooltip(checkbox, "\n".join(descriptions)))
+        dialog.setting_tooltips = setting_tooltips
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=(10, 0))
 
@@ -608,6 +799,7 @@ class PowerAnalysisApp:
                 values=(
                     f"#{row.batch_id}",
                     row.product,
+                    "—" if pd.isna(row.rated_power_kw) else f"{row.rated_power_kw:g}",
                     row.process_ids,
                     row.temperature_points,
                     row.begin_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -615,12 +807,13 @@ class PowerAnalysisApp:
                     f"{row.duration_hours * 60:.1f}",
                     f"{row.pass_rate:.1%} ({row.passed_rows}/{row.row_count})",
                     row.pos_count,
+                    "—" if pd.isna(row.total_positions) else f"{row.total_positions:g}",
                     batch_type,
-                    row.sample_count,
                     f"{row.coverage_ratio:.1%}",
+                    "—" if pd.isna(row.meter_energy_kwh) else f"{row.meter_energy_kwh:.3f}",
                     "—" if pd.isna(row.allocated_energy_kwh) else f"{row.allocated_energy_kwh:.3f}",
+                    "—" if pd.isna(row.unit_avg_energy_kwh) else f"{row.unit_avg_energy_kwh:.3f}",
                     "—" if pd.isna(row.avg_power_kw) else f"{row.avg_power_kw:.3f}",
-                    "—" if pd.isna(row.peak_power_kw) else f"{row.peak_power_kw:.3f}",
                 ),
             )
 
@@ -736,7 +929,15 @@ class PowerAnalysisApp:
 
 def main() -> int:
     args = parse_args()
-    kanban, eip = resolve_sources(args.search_dir.resolve(), args.kanban, args.eip)
+    try:
+        kanban, eip = resolve_sources(args.search_dir.resolve(), args.kanban, args.eip)
+    except FileNotFoundError:
+        if args.preprocess_only:
+            raise
+        selected = choose_sources_interactively()
+        if selected is None:
+            return 1
+        kanban, eip = selected
     database = args.database.resolve()
     if args.preprocess_only:
         if args.force or not cache_is_current(database, kanban, eip):
